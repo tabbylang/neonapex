@@ -1,0 +1,334 @@
+// Neon Apex procedural sound module.
+//
+// The game owns no audio handles directly. This module builds one real-time
+// synthesis graph for the engine and schedules short oscillator-based effects
+// for race events. If a playback device is unavailable, initialization fails
+// softly and the game continues silently.
+
+use audio
+
+const bool AUDIO_AVAILABLE = true
+const int SAMPLE_RATE = 48000
+const int CHANNELS = 2
+
+var bool enabled = false
+var real master_volume = 0.34
+var int context = 0
+var int engine_osc = 0
+var int engine_filter = 0
+var int engine_gain = 0
+var int effect_osc = 0
+var int effect_gain = 0
+var int global_osc = 0
+var int global_gain = 0
+var int level_osc = 0
+var int level_gain = 0
+var int music_bass_osc = 0
+var int music_bass_gain = 0
+var int music_harmony_osc = 0
+var int music_harmony_gain = 0
+var int music_pulse_osc = 0
+var int music_pulse_gain = 0
+var real music_time = 0.0
+var bool global_music = false
+var bool level_music = false
+var int active_theme = 0
+var int global_note = 0
+var int level_note = 0
+var bool engine_running = false
+
+function init() :
+{
+    enabled = false
+    engine_running = false
+    music_time = 0.0
+    global_music = false
+    level_music = false
+    try {
+        context = audio.context(SAMPLE_RATE, CHANNELS, 1)
+        audio.set_gain(context, master_volume)
+        engine_osc = audio.oscillator(context, `sawtooth`, 180)
+        engine_filter = audio.filter(context, `lowpass`, 900, 0.72)
+        engine_gain = audio.gain(context, 0.0)
+        effect_osc = audio.oscillator(context, `sine`, 440)
+        effect_gain = audio.gain(context, 0.0)
+        global_osc = audio.oscillator(context, `triangle`, 110)
+        global_gain = audio.gain(context, 0.0)
+        level_osc = audio.oscillator(context, `sine`, 220)
+        level_gain = audio.gain(context, 0.0)
+        music_bass_osc = audio.oscillator(context, `triangle`, 110)
+        music_bass_gain = audio.gain(context, 0.0)
+        music_harmony_osc = audio.oscillator(context, `sine`, 330)
+        music_harmony_gain = audio.gain(context, 0.0)
+        music_pulse_osc = audio.oscillator(context, `square`, 440)
+        music_pulse_gain = audio.gain(context, 0.0)
+        audio.connect(engine_osc, engine_filter)
+        audio.connect(engine_filter, engine_gain)
+        audio.connect(engine_gain, context)
+        audio.connect(effect_osc, effect_gain)
+        audio.connect(effect_gain, context)
+        audio.connect(global_osc, global_gain)
+        audio.connect(global_gain, context)
+        audio.connect(level_osc, level_gain)
+        audio.connect(level_gain, context)
+        audio.connect(music_bass_osc, music_bass_gain)
+        audio.connect(music_bass_gain, context)
+        audio.connect(music_harmony_osc, music_harmony_gain)
+        audio.connect(music_harmony_gain, context)
+        audio.connect(music_pulse_osc, music_pulse_gain)
+        audio.connect(music_pulse_gain, context)
+        // Start the long-lived engine oscillator once. Later engine events only
+        // change its gain and pitch; WebAudio-style nodes cannot be started twice.
+        audio.start(engine_osc)
+        audio.start(effect_osc)
+        audio.start(global_osc)
+        audio.start(level_osc)
+        audio.start(music_bass_osc)
+        audio.start(music_harmony_osc)
+        audio.start(music_pulse_osc)
+        audio.context_resume(context)
+        engine_running = false
+        enabled = true
+        return true
+    }
+    catch (err) {
+        if (context != 0) {
+            try {
+                audio.context_close(context)
+            }
+            catch (close_err) {
+            }
+        }
+        context = 0
+        engine_osc = 0
+        engine_filter = 0
+        engine_gain = 0
+        effect_osc = 0
+        effect_gain = 0
+        global_osc = 0
+        global_gain = 0
+        level_osc = 0
+        level_gain = 0
+        music_bass_osc = 0
+        music_bass_gain = 0
+        music_harmony_osc = 0
+        music_harmony_gain = 0
+        music_pulse_osc = 0
+        music_pulse_gain = 0
+        global_note = 0
+        level_note = 0
+        enabled = false
+        return false
+    }
+}
+
+function is_available() :
+{
+    return enabled && AUDIO_AVAILABLE
+}
+
+function set_enabled(value) :
+{
+    enabled = value && AUDIO_AVAILABLE && context != 0
+    return enabled
+}
+
+function set_master(value) :
+{
+    master_volume = value
+    if (master_volume < 0.0) { master_volume = 0.0 }
+    if (master_volume > 1.0) { master_volume = 1.0 }
+    if (enabled && context != 0) { audio.set_gain(context, master_volume) }
+    return master_volume
+}
+
+function start_engine(pitch) :
+{
+    if (!enabled || context == 0 || engine_osc == 0) { return 0 }
+    var real frequency = 145.0 + pitch * 48.0
+    if (frequency < 110.0) { frequency = 110.0 }
+    if (frequency > 360.0) { frequency = 360.0 }
+    audio.set_param(engine_osc, `frequency`, frequency)
+    audio.set_param(engine_gain, `gain`, 0.075)
+    engine_running = true
+    audio.context_resume(context)
+    return 1
+}
+
+function stop_engine() :
+{
+    if (!enabled || context == 0 || engine_gain == 0) { return 0 }
+    audio.ramp_param(engine_gain, `gain`, 0.0, 0.08)
+    engine_running = false
+    return 1
+}
+
+function start_music(track, theme: 0) :
+{
+    if (!enabled || context == 0) { return 0 }
+    if (track == `global`) {
+        audio.set_param(global_osc, `frequency`, 220.0)
+        audio.set_param(global_gain, `gain`, 0.07)
+        global_note = 0
+        global_music = true
+    } else {
+        var real root = 220.0 + theme * 44.0
+        audio.set_param(level_osc, `frequency`, root)
+        audio.set_param(level_gain, `gain`, 0.085)
+        active_theme = theme
+        level_note = 0
+        level_music = true
+    }
+    return 1
+}
+
+function stop_music(track) :
+{
+    if (!enabled || context == 0) { return 0 }
+    if (track == `global`) {
+        audio.ramp_param(global_gain, `gain`, 0.0, 0.20)
+        global_music = false
+    } else {
+        audio.ramp_param(level_gain, `gain`, 0.0, 0.20)
+        level_music = false
+    }
+    return 1
+}
+
+function trigger_tone(waveform, frequency, gain_value, duration, pitch) :
+{
+    if (!enabled || context == 0 || effect_osc == 0) { return 0 }
+    audio.set_param(effect_osc, `frequency`, frequency * pitch)
+    audio.set_param(effect_gain, `gain`, gain_value)
+    audio.ramp_param(effect_gain, `gain`, 0.0, duration)
+    return 1
+}
+
+// Event names remain stable for the game logic. The timbres are deliberately
+// synthesized so no external samples or asset files are required.
+function play(event_name, gain: 1.0, pitch: 1.0) :
+{
+    if (!enabled) { return 0 }
+    if (event_name == `engine`) { return start_engine(pitch) }
+    if (event_name == `countdown`) { return trigger_tone(`square`, 740.0, gain * 0.24, 0.12, pitch) }
+    if (event_name == `throttle`) { return trigger_tone(`sine`, 360.0, gain * 0.12, 0.07, pitch) }
+    if (event_name == `brake`) { return trigger_tone(`triangle`, 110.0, gain * 0.16, 0.11, pitch) }
+    if (event_name == `collision`) { return trigger_tone(`sawtooth`, 82.0, gain * 0.34, 0.24, pitch) }
+    if (event_name == `overtake`) { return trigger_tone(`triangle`, 620.0, gain * 0.20, 0.18, pitch) }
+    if (event_name == `finish`) {
+        trigger_tone(`sine`, 520.0, gain * 0.20, 0.24, pitch)
+        return trigger_tone(`sine`, 780.0, gain * 0.16, 0.34, pitch)
+    }
+    if (event_name == `pause`) {
+        stop_engine()
+        return trigger_tone(`triangle`, 180.0, gain * 0.14, 0.12, pitch)
+    }
+    if (event_name == `menu`) {
+        stop_engine()
+        return trigger_tone(`sine`, 260.0, gain * 0.10, 0.10, pitch)
+    }
+    return 0
+}
+
+function stop(event_name) :
+{
+    if (event_name == `engine`) { return stop_engine() }
+    return 0
+}
+
+function update(delta, current_speed: 0.72) :
+{
+    if (!enabled || context == 0 || engine_osc == 0) { return 0 }
+    music_time = music_time + delta
+    if (music_time > 100000.0) { music_time = 0.0 }
+    var real beat = music_time * 1.75
+    var int step = math_floor(beat) % 16
+    var int bar = math_floor(beat / 4.0) % 4
+    var real pulse = 0.5 + 0.5 * math_sin(music_time * 10.9956)
+    if (global_music) {
+        var real global_root = 220.0
+        if (step == 4 || step == 10) { global_root = 277.18 }
+        if (step == 7 || step == 13) { global_root = 329.63 }
+        if (step == 15) { global_root = 246.94 }
+        audio.set_param(global_osc, `frequency`, global_root)
+        audio.set_param(global_gain, `gain`, 0.045 + pulse * 0.018)
+        audio.set_param(music_bass_osc, `frequency`, 110.0 + bar * 18.0)
+        var real bass_gain = 0.025
+        if (step % 4 == 0) { bass_gain = 0.043 }
+        audio.set_param(music_bass_gain, `gain`, bass_gain)
+        audio.set_param(music_harmony_osc, `frequency`, global_root * 1.5)
+        var real harmony_gain = 0.018
+        if (step == 7 || step == 15) { harmony_gain = 0.036 }
+        audio.set_param(music_harmony_gain, `gain`, harmony_gain)
+        audio.set_param(music_pulse_osc, `frequency`, global_root * 2.0)
+        var real pulse_gain = 0.0
+        if (step % 2 == 0) { pulse_gain = 0.010 }
+        audio.set_param(music_pulse_gain, `gain`, pulse_gain)
+    }
+    if (level_music) {
+        var real tonic = 220.0 + active_theme * 44.0
+        var real degree = 1.0
+        if (step == 3 || step == 11) { degree = 1.2 }
+        if (step == 6 || step == 14) { degree = 1.5 }
+        if (step == 8) { degree = 0.9 }
+        var real level_root = tonic * degree
+        if (active_theme == 1) { level_root = level_root * 0.91 }
+        if (active_theme == 2) { level_root = level_root * 1.08 }
+        audio.set_param(level_osc, `frequency`, level_root)
+        audio.set_param(level_gain, `gain`, 0.042 + pulse * 0.018)
+        audio.set_param(music_bass_osc, `frequency`, tonic * 0.5)
+        var real level_bass_gain = 0.030
+        if (step % 4 == 0) { level_bass_gain = 0.052 }
+        audio.set_param(music_bass_gain, `gain`, level_bass_gain)
+        audio.set_param(music_harmony_osc, `frequency`, level_root * 1.5)
+        var real level_harmony_gain = 0.020
+        if (step == 6 || step == 14) { level_harmony_gain = 0.038 }
+        audio.set_param(music_harmony_gain, `gain`, level_harmony_gain)
+        audio.set_param(music_pulse_osc, `frequency`, level_root * 2.0)
+        var real level_pulse_gain = 0.0
+        if (step % 2 == 0) { level_pulse_gain = 0.012 }
+        audio.set_param(music_pulse_gain, `gain`, level_pulse_gain)
+    }
+    if (!engine_running) { return 1 }
+    var real frequency = 145.0 + current_speed * 48.0 + math_sin(delta * 37.0) * 2.0
+    if (frequency < 110.0) { frequency = 110.0 }
+    if (frequency > 360.0) { frequency = 360.0 }
+    var real volume = 0.045 + current_speed * 0.026
+    if (volume > 0.09) { volume = 0.09 }
+    audio.set_param(engine_osc, `frequency`, frequency)
+    audio.set_param(engine_filter, `frequency`, 620.0 + current_speed * 720.0)
+    audio.set_param(engine_gain, `gain`, volume)
+    return 1
+}
+
+function shutdown() :
+{
+    if (context != 0) {
+        try {
+            audio.context_suspend(context)
+            audio.context_close(context)
+        }
+        catch (err) {
+        }
+    }
+    context = 0
+    engine_osc = 0
+    engine_filter = 0
+    engine_gain = 0
+    effect_osc = 0
+    effect_gain = 0
+    global_osc = 0
+    global_gain = 0
+    level_osc = 0
+    level_gain = 0
+    music_bass_osc = 0
+    music_bass_gain = 0
+    music_harmony_osc = 0
+    music_harmony_gain = 0
+    music_pulse_osc = 0
+    music_pulse_gain = 0
+    global_note = 0
+    level_note = 0
+    engine_running = false
+    enabled = false
+}

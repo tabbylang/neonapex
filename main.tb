@@ -1,0 +1,1197 @@
+// Neon Apex — GPU arcade racing career.
+//
+// Run:
+//   tabby run main.manifest
+//
+// The CPU owns the career state, physics, AI and HUD. The Metal/WGPU compute
+// shader renders the complete 640x360 frame every tick and receives the live
+// race state through a compact uniform buffer.
+
+use gui
+use gpu
+use sound
+use track
+use renderer
+
+const int STATE_MENU = 0
+const int STATE_COUNTDOWN = 1
+const int STATE_RACE = 2
+const int STATE_PAUSED = 3
+const int STATE_RESULTS = 4
+
+const int LEVEL_COUNT = 3
+const real TRACK_LENGTH = 1200.0
+const real METERS_PER_TICK = 55.0
+const real SPEED_DISPLAY_SCALE = 120.0
+const real MAX_SPEED = 1.333333333
+const real MIN_SPEED = -0.166666667
+const real THROTTLE_STEP = 0.04
+const real BRAKE_STEP = 0.05
+const real COAST_DECEL = 0.10
+const real COLLISION_DECEL = 0.28
+const real FINISH_DECEL = 5.5
+
+var int win = 0
+var int screen = 0
+var int screen_image = 0
+var int hud_top = 0
+var int hud_bottom = 0
+var int hud_diag = 0
+var int status = 0
+var int hint = 0
+var int start_button = 0
+var int next_button = 0
+var int restart_button = 0
+var int pause_button = 0
+var int menu_button = 0
+var int reset_button = 0
+var int quit_button = 0
+
+var int device = 0
+var int pipeline = 0
+var int pixels_buffer = 0
+var int uniforms = 0
+var int font_atlas_buffer = 0
+var int glyph_instances_buffer = 0
+var list bindings = list_new()
+var string gpu_name = ``
+
+// Render diagnostics and live quality controls.
+var int fps_window_ms = 0
+var int fps_frames = 0
+var real fps_value = 0.0
+var int frame_time_ms = 0
+var real primary_rays = 9.0
+var real reflection_bounces = 4.0
+var real shadow_samples = 4.0
+var int quality_frame = 0
+var int rays_slider = 0
+var int reflections_slider = 0
+var int shadows_slider = 0
+var int rays_value_label = 0
+var int reflections_value_label = 0
+var int shadows_value_label = 0
+
+var int state = STATE_MENU
+var int current_level = 0
+var int unlocked_level = 0
+var bool career_complete = false
+var int laps = 2
+var real total_distance = 2400.0
+var real race_distance = 0.0
+var real race_time = 0.0
+var real countdown = 0.0
+var int last_ms = 0
+var real player_x = 0.0
+var real player_world_x = 0.0
+var real speed = 0.72
+var real camera_shake = 0.0
+var real collision_cooldown = 0.0
+var real damage = 0.0
+var real player_heading = 0.0
+var int score = 0
+var int collisions = 0
+var int overtakes = 0
+var int race_rank = 1
+var int previous_rank = 1
+var real best_time = 0.0
+
+var real ai1_distance = -18.0
+var real ai2_distance = -42.0
+var real ai3_distance = -66.0
+var real ai4_distance = -90.0
+var real ai1_lane = -0.52
+var real ai2_lane = 0.18
+var real ai3_lane = 0.52
+var real ai4_lane = -0.18
+var real map_pulse = 0.0
+var real finish_flash = 0.0
+var bool finish_braking = false
+var int countdown_phase = 3
+
+use renderer
+
+function current_level_name() :
+{
+    if (current_level == 0) { return `1  /  NEON COAST` }
+    if (current_level == 1) { return `2  /  STORM CIRCUIT` }
+    return `3  /  CANYON OVERDRIVE`
+}
+
+function level_theme() :
+{
+    return current_level
+}
+
+function current_laps() :
+{
+    if (current_level == 2) { return 3 }
+    return 2
+}
+
+function current_ai_bias() :
+{
+    if (current_level == 0) { return 0.0 }
+    if (current_level == 1) { return 0.12 }
+    return 0.22
+}
+
+function two_digits(value) :
+{
+    if (value < 10) { return `0` + to_string(value) }
+    return to_string(value)
+}
+
+function format_time(value) :
+{
+    var int whole = math_floor(value)
+    var int mins = whole / 60
+    var int secs = whole % 60
+    var int centis = math_floor((value - whole) * 100.0)
+    return two_digits(mins) + `:` + two_digits(secs) + `.` + two_digits(centis)
+}
+
+function choose_device() :
+{
+    var list cards = gpu.devices()
+    for (var int i = 0; i < list_size(cards); i = i + 1) {
+        var dict card = list_get(cards, i)
+        if (!dict_get(card, `software`)) { return i }
+    }
+    throw `GPU_UNAVAILABLE: no hardware adapter`
+}
+
+function glyph_row(code, row) :
+{
+    if (code == 65) {
+        if (row == 0) { return 14 }
+        if (row == 1) { return 17 }
+        if (row == 2) { return 17 }
+        if (row == 3) { return 31 }
+        if (row == 4) { return 17 }
+        if (row == 5) { return 17 }
+        if (row == 6) { return 17 }
+    }
+    if (code == 66) {
+        if (row == 0) { return 30 }
+        if (row == 1) { return 17 }
+        if (row == 2) { return 17 }
+        if (row == 3) { return 30 }
+        if (row == 4) { return 17 }
+        if (row == 5) { return 17 }
+        if (row == 6) { return 30 }
+    }
+    if (code == 67) {
+        if (row == 0) { return 15 }
+        if (row == 1) { return 16 }
+        if (row == 2) { return 16 }
+        if (row == 3) { return 16 }
+        if (row == 4) { return 16 }
+        if (row == 5) { return 16 }
+        if (row == 6) { return 15 }
+    }
+    if (code == 68) {
+        if (row == 0) { return 30 }
+        if (row == 1) { return 17 }
+        if (row == 2) { return 17 }
+        if (row == 3) { return 17 }
+        if (row == 4) { return 17 }
+        if (row == 5) { return 17 }
+        if (row == 6) { return 30 }
+    }
+    if (code == 69) {
+        if (row == 0) { return 31 }
+        if (row == 1) { return 16 }
+        if (row == 2) { return 16 }
+        if (row == 3) { return 30 }
+        if (row == 4) { return 16 }
+        if (row == 5) { return 16 }
+        if (row == 6) { return 31 }
+    }
+    if (code == 70) {
+        if (row == 0) { return 31 }
+        if (row == 1) { return 16 }
+        if (row == 2) { return 16 }
+        if (row == 3) { return 30 }
+        if (row == 4) { return 16 }
+        if (row == 5) { return 16 }
+        if (row == 6) { return 16 }
+    }
+    if (code == 71) {
+        if (row == 0) { return 15 }
+        if (row == 1) { return 16 }
+        if (row == 2) { return 16 }
+        if (row == 3) { return 23 }
+        if (row == 4) { return 17 }
+        if (row == 5) { return 17 }
+        if (row == 6) { return 15 }
+    }
+    if (code == 72) {
+        if (row == 0) { return 17 }
+        if (row == 1) { return 17 }
+        if (row == 2) { return 17 }
+        if (row == 3) { return 31 }
+        if (row == 4) { return 17 }
+        if (row == 5) { return 17 }
+        if (row == 6) { return 17 }
+    }
+    if (code == 73) {
+        if (row == 0) { return 31 }
+        if (row == 1) { return 4 }
+        if (row == 2) { return 4 }
+        if (row == 3) { return 4 }
+        if (row == 4) { return 4 }
+        if (row == 5) { return 4 }
+        if (row == 6) { return 31 }
+    }
+    if (code == 74) {
+        if (row == 0) { return 7 }
+        if (row == 1) { return 2 }
+        if (row == 2) { return 2 }
+        if (row == 3) { return 2 }
+        if (row == 4) { return 2 }
+        if (row == 5) { return 18 }
+        if (row == 6) { return 12 }
+    }
+    if (code == 75) {
+        if (row == 0) { return 17 }
+        if (row == 1) { return 18 }
+        if (row == 2) { return 20 }
+        if (row == 3) { return 24 }
+        if (row == 4) { return 20 }
+        if (row == 5) { return 18 }
+        if (row == 6) { return 17 }
+    }
+    if (code == 76) {
+        if (row == 0) { return 16 }
+        if (row == 1) { return 16 }
+        if (row == 2) { return 16 }
+        if (row == 3) { return 16 }
+        if (row == 4) { return 16 }
+        if (row == 5) { return 16 }
+        if (row == 6) { return 31 }
+    }
+    if (code == 77) {
+        if (row == 0) { return 17 }
+        if (row == 1) { return 27 }
+        if (row == 2) { return 21 }
+        if (row == 3) { return 21 }
+        if (row == 4) { return 17 }
+        if (row == 5) { return 17 }
+        if (row == 6) { return 17 }
+    }
+    if (code == 78) {
+        if (row == 0) { return 17 }
+        if (row == 1) { return 25 }
+        if (row == 2) { return 25 }
+        if (row == 3) { return 21 }
+        if (row == 4) { return 19 }
+        if (row == 5) { return 19 }
+        if (row == 6) { return 17 }
+    }
+    if (code == 79) {
+        if (row == 0) { return 14 }
+        if (row == 1) { return 17 }
+        if (row == 2) { return 17 }
+        if (row == 3) { return 17 }
+        if (row == 4) { return 17 }
+        if (row == 5) { return 17 }
+        if (row == 6) { return 14 }
+    }
+    if (code == 80) {
+        if (row == 0) { return 30 }
+        if (row == 1) { return 17 }
+        if (row == 2) { return 17 }
+        if (row == 3) { return 30 }
+        if (row == 4) { return 16 }
+        if (row == 5) { return 16 }
+        if (row == 6) { return 16 }
+    }
+    if (code == 81) {
+        if (row == 0) { return 14 }
+        if (row == 1) { return 17 }
+        if (row == 2) { return 17 }
+        if (row == 3) { return 17 }
+        if (row == 4) { return 21 }
+        if (row == 5) { return 18 }
+        if (row == 6) { return 13 }
+    }
+    if (code == 82) {
+        if (row == 0) { return 30 }
+        if (row == 1) { return 17 }
+        if (row == 2) { return 17 }
+        if (row == 3) { return 30 }
+        if (row == 4) { return 20 }
+        if (row == 5) { return 18 }
+        if (row == 6) { return 17 }
+    }
+    if (code == 83) {
+        if (row == 0) { return 15 }
+        if (row == 1) { return 16 }
+        if (row == 2) { return 16 }
+        if (row == 3) { return 14 }
+        if (row == 4) { return 1 }
+        if (row == 5) { return 1 }
+        if (row == 6) { return 30 }
+    }
+    if (code == 84) {
+        if (row == 0) { return 31 }
+        if (row == 1) { return 4 }
+        if (row == 2) { return 4 }
+        if (row == 3) { return 4 }
+        if (row == 4) { return 4 }
+        if (row == 5) { return 4 }
+        if (row == 6) { return 4 }
+    }
+    if (code == 85) {
+        if (row == 0) { return 17 }
+        if (row == 1) { return 17 }
+        if (row == 2) { return 17 }
+        if (row == 3) { return 17 }
+        if (row == 4) { return 17 }
+        if (row == 5) { return 17 }
+        if (row == 6) { return 14 }
+    }
+    if (code == 86) {
+        if (row == 0) { return 17 }
+        if (row == 1) { return 17 }
+        if (row == 2) { return 17 }
+        if (row == 3) { return 17 }
+        if (row == 4) { return 17 }
+        if (row == 5) { return 10 }
+        if (row == 6) { return 4 }
+    }
+    if (code == 87) {
+        if (row == 0) { return 17 }
+        if (row == 1) { return 17 }
+        if (row == 2) { return 17 }
+        if (row == 3) { return 21 }
+        if (row == 4) { return 21 }
+        if (row == 5) { return 27 }
+        if (row == 6) { return 17 }
+    }
+    if (code == 88) {
+        if (row == 0) { return 17 }
+        if (row == 1) { return 17 }
+        if (row == 2) { return 10 }
+        if (row == 3) { return 4 }
+        if (row == 4) { return 10 }
+        if (row == 5) { return 17 }
+        if (row == 6) { return 17 }
+    }
+    if (code == 89) {
+        if (row == 0) { return 17 }
+        if (row == 1) { return 17 }
+        if (row == 2) { return 10 }
+        if (row == 3) { return 4 }
+        if (row == 4) { return 4 }
+        if (row == 5) { return 4 }
+        if (row == 6) { return 4 }
+    }
+    if (code == 90) {
+        if (row == 0) { return 31 }
+        if (row == 1) { return 1 }
+        if (row == 2) { return 2 }
+        if (row == 3) { return 4 }
+        if (row == 4) { return 8 }
+        if (row == 5) { return 16 }
+        if (row == 6) { return 31 }
+    }
+    if (code == 48) {
+        if (row == 0) { return 14 }
+        if (row == 1) { return 17 }
+        if (row == 2) { return 19 }
+        if (row == 3) { return 21 }
+        if (row == 4) { return 25 }
+        if (row == 5) { return 17 }
+        if (row == 6) { return 14 }
+    }
+    if (code == 49) {
+        if (row == 0) { return 4 }
+        if (row == 1) { return 12 }
+        if (row == 2) { return 4 }
+        if (row == 3) { return 4 }
+        if (row == 4) { return 4 }
+        if (row == 5) { return 4 }
+        if (row == 6) { return 14 }
+    }
+    if (code == 50) {
+        if (row == 0) { return 14 }
+        if (row == 1) { return 17 }
+        if (row == 2) { return 1 }
+        if (row == 3) { return 2 }
+        if (row == 4) { return 4 }
+        if (row == 5) { return 8 }
+        if (row == 6) { return 31 }
+    }
+    if (code == 51) {
+        if (row == 0) { return 30 }
+        if (row == 1) { return 1 }
+        if (row == 2) { return 1 }
+        if (row == 3) { return 14 }
+        if (row == 4) { return 1 }
+        if (row == 5) { return 1 }
+        if (row == 6) { return 30 }
+    }
+    if (code == 52) {
+        if (row == 0) { return 2 }
+        if (row == 1) { return 6 }
+        if (row == 2) { return 10 }
+        if (row == 3) { return 18 }
+        if (row == 4) { return 31 }
+        if (row == 5) { return 2 }
+        if (row == 6) { return 2 }
+    }
+    if (code == 53) {
+        if (row == 0) { return 31 }
+        if (row == 1) { return 16 }
+        if (row == 2) { return 16 }
+        if (row == 3) { return 30 }
+        if (row == 4) { return 1 }
+        if (row == 5) { return 1 }
+        if (row == 6) { return 30 }
+    }
+    if (code == 54) {
+        if (row == 0) { return 14 }
+        if (row == 1) { return 16 }
+        if (row == 2) { return 16 }
+        if (row == 3) { return 30 }
+        if (row == 4) { return 17 }
+        if (row == 5) { return 17 }
+        if (row == 6) { return 14 }
+    }
+    if (code == 55) {
+        if (row == 0) { return 31 }
+        if (row == 1) { return 1 }
+        if (row == 2) { return 2 }
+        if (row == 3) { return 4 }
+        if (row == 4) { return 8 }
+        if (row == 5) { return 8 }
+        if (row == 6) { return 8 }
+    }
+    if (code == 56) {
+        if (row == 0) { return 14 }
+        if (row == 1) { return 17 }
+        if (row == 2) { return 17 }
+        if (row == 3) { return 14 }
+        if (row == 4) { return 17 }
+        if (row == 5) { return 17 }
+        if (row == 6) { return 14 }
+    }
+    if (code == 57) {
+        if (row == 0) { return 14 }
+        if (row == 1) { return 17 }
+        if (row == 2) { return 17 }
+        if (row == 3) { return 15 }
+        if (row == 4) { return 1 }
+        if (row == 5) { return 1 }
+        if (row == 6) { return 14 }
+    }
+    if (code == 47) {
+        if (row == 0) { return 1 }
+        if (row == 1) { return 2 }
+        if (row == 2) { return 2 }
+        if (row == 3) { return 4 }
+        if (row == 4) { return 8 }
+        if (row == 5) { return 8 }
+        if (row == 6) { return 16 }
+    }
+    return 0
+}
+
+function create_font_atlas() :
+{
+    var list data = list_new()
+    for (var int code = 0; code < 128; code = code + 1) {
+        for (var int row = 0; row < 8; row = row + 1) {
+            list_push(data, glyph_row(code, row))
+        }
+    }
+    return data
+}
+
+function ascii_code(ch) :
+{
+    if (ch == `A`) { return 65 }
+    if (ch == `B`) { return 66 }
+    if (ch == `C`) { return 67 }
+    if (ch == `D`) { return 68 }
+    if (ch == `E`) { return 69 }
+    if (ch == `F`) { return 70 }
+    if (ch == `G`) { return 71 }
+    if (ch == `H`) { return 72 }
+    if (ch == `I`) { return 73 }
+    if (ch == `J`) { return 74 }
+    if (ch == `K`) { return 75 }
+    if (ch == `L`) { return 76 }
+    if (ch == `M`) { return 77 }
+    if (ch == `N`) { return 78 }
+    if (ch == `O`) { return 79 }
+    if (ch == `P`) { return 80 }
+    if (ch == `Q`) { return 81 }
+    if (ch == `R`) { return 82 }
+    if (ch == `S`) { return 83 }
+    if (ch == `T`) { return 84 }
+    if (ch == `U`) { return 85 }
+    if (ch == `V`) { return 86 }
+    if (ch == `W`) { return 87 }
+    if (ch == `X`) { return 88 }
+    if (ch == `Y`) { return 89 }
+    if (ch == `Z`) { return 90 }
+    if (ch == `0`) { return 48 }
+    if (ch == `1`) { return 49 }
+    if (ch == `2`) { return 50 }
+    if (ch == `3`) { return 51 }
+    if (ch == `4`) { return 52 }
+    if (ch == `5`) { return 53 }
+    if (ch == `6`) { return 54 }
+    if (ch == `7`) { return 55 }
+    if (ch == `8`) { return 56 }
+    if (ch == `9`) { return 57 }
+    if (ch == `/`) { return 47 }
+    return 0
+}
+
+function append_glyph_text(instances, text, x, y, sx, sy, red, green, blue) :
+{
+    var real cursor = x
+    for (var int i = 0; i < str_len(text); i = i + 1) {
+        var string ch = str_char_at(text, i)
+        var int code = ascii_code(ch)
+        if (code > 32) {
+            list_push(instances, cursor)
+            list_push(instances, y)
+            list_push(instances, sx)
+            list_push(instances, sy)
+            list_push(instances, red)
+            list_push(instances, green)
+            list_push(instances, blue)
+            list_push(instances, code)
+        }
+        cursor = cursor + sx * 6.0
+    }
+}
+
+function build_glyph_instances() :
+{
+    var list data = list_new()
+    var string state_text = `SELECT START`
+    if (damage > 0.035) { state_text = `IMPACT` }
+    elseif (state == STATE_COUNTDOWN) { state_text = `GET READY` }
+    elseif (state == STATE_RACE) { state_text = `RACE LIVE` }
+    elseif (state == STATE_PAUSED) { state_text = `PAUSED` }
+    elseif (state == STATE_RESULTS) { state_text = `FINISH` }
+    append_glyph_text(data, state_text, 0.035, 0.870, 0.0030, 0.0060, 1.0, 0.63, 0.30)
+    append_glyph_text(data, `SPEED ` + to_string(math_floor(speed * SPEED_DISPLAY_SCALE)) + ` KMH`, 0.035, 0.916, 0.0025, 0.0048, 0.80, 0.92, 1.0)
+    append_glyph_text(data, `A/D STEER  W/S SPEED  SPACE PAUSE  R RESTART  ESC MENU`, 0.020, 0.967, 0.0018, 0.0040, 0.78, 0.88, 1.0)
+    while (list_size(data) < 256 * 8) {
+        list_push(data, 0.0)
+    }
+    return data
+}
+
+function init_gpu() :
+{
+    var int index = choose_device()
+    device = gpu.open(index)
+    var any info = gpu.info(device)
+    gpu_name = dict_get(info, `name`) + ` / ` + dict_get(info, `backend`)
+    pipeline = gpu.compile(device, renderer.shader_source())
+    pixels_buffer = gpu.buffer(device, 640 * 360 * 4)
+    uniforms = gpu.buffer(device, 96, `uniform`)
+    font_atlas_buffer = gpu.buffer(device, 128 * 8 * 4)
+    glyph_instances_buffer = gpu.buffer(device, 256 * 8 * 4)
+    gpu.write(font_atlas_buffer, gpu.pack_u32(create_font_atlas()))
+    list_push(bindings, pixels_buffer)
+    list_push(bindings, uniforms)
+    list_push(bindings, font_atlas_buffer)
+    list_push(bindings, glyph_instances_buffer)
+}
+
+function quality_text() :
+{
+    return `RAYS ` + to_string(math_floor(primary_rays)) + `   REFLECTIONS ` + to_string(math_floor(reflection_bounces)) + `   SHADOWS ` + to_string(math_floor(shadow_samples))
+}
+
+function update_quality_labels() :
+{
+    gui.set_text(rays_value_label, to_string(math_floor(primary_rays)))
+    gui.set_text(reflections_value_label, to_string(math_floor(reflection_bounces)))
+    gui.set_text(shadows_value_label, to_string(math_floor(shadow_samples)))
+    gui.set_text(hud_diag, `FPS ` + to_string(math_floor(fps_value)) + `  ·  FRAME ` + to_string(frame_time_ms) + ` ms  ·  ` + quality_text())
+}
+
+function on_quality(ev) :
+{
+    var int target = dict_get(ev, `target`)
+    var real value = dict_get(ev, `arg`)
+    if (target == rays_slider) { primary_rays = value }
+    elseif (target == reflections_slider) { reflection_bounces = value }
+    elseif (target == shadows_slider) { shadow_samples = value }
+    quality_frame = quality_frame + 1
+    update_quality_labels()
+    render_frame()
+}
+
+function world_center(z) :
+{
+    return track.center(z, current_level)
+}
+
+function render_frame() :
+{
+    var list values = list_new()
+    // Keep this order in lockstep with the 96-byte WGSL Params struct:
+    // race vec4, track vec4, two AI pose vec4s, quality vec4, control vec4.
+    list_push(values, race_time)
+    list_push(values, player_x)
+    list_push(values, speed)
+    list_push(values, level_theme())
+    list_push(values, race_distance)
+    list_push(values, camera_shake)
+    if (collision_cooldown > 0.0) { list_push(values, 1.0) }
+    else { list_push(values, 0.0) }
+    list_push(values, TRACK_LENGTH)
+    list_push(values, ai1_distance)
+    list_push(values, ai1_lane)
+    list_push(values, ai2_distance)
+    list_push(values, ai2_lane)
+    list_push(values, ai3_distance)
+    list_push(values, ai3_lane)
+    list_push(values, ai4_distance)
+    list_push(values, ai4_lane)
+    list_push(values, primary_rays)
+    list_push(values, reflection_bounces)
+    list_push(values, shadow_samples)
+    list_push(values, 0.0)
+    list_push(values, state)
+    list_push(values, player_heading)
+    list_push(values, damage)
+    list_push(values, finish_flash)
+    var int started_ms = timestamp_ms()
+    gpu.write(glyph_instances_buffer, gpu.pack_f32(build_glyph_instances()))
+    gpu.write(uniforms, gpu.pack_f32(values))
+    gpu.dispatch(pipeline, bindings, (640 * 360 + 63) / 64)
+    var stream frame = gpu.read(pixels_buffer, 0, 640 * 360 * 4)
+    if (stream_size(frame) != 640 * 360 * 4) {
+        throw `GPU_BACKEND: incomplete frame readback`
+    }
+    gui.image_update(screen_image, frame)
+    frame_time_ms = timestamp_ms() - started_ms
+    fps_frames = fps_frames + 1
+    if (fps_window_ms == 0) { fps_window_ms = timestamp_ms() }
+}
+
+function calculate_rank() :
+{
+    var int rank = 1
+    if (ai1_distance > race_distance) { rank = rank + 1 }
+    if (ai2_distance > race_distance) { rank = rank + 1 }
+    if (ai3_distance > race_distance) { rank = rank + 1 }
+    if (ai4_distance > race_distance) { rank = rank + 1 }
+    return rank
+}
+
+function update_hud() :
+{
+    var int lap_now = math_floor(race_distance / TRACK_LENGTH) + 1
+    if (lap_now > laps) { lap_now = laps }
+    var int speed_display = math_floor(speed * SPEED_DISPLAY_SCALE)
+    gui.set_text(hud_top, current_level_name() + `    LAP ` + to_string(lap_now) + `/` + to_string(laps) +
+                 `    POS ` + to_string(race_rank) + `/5`)
+    gui.set_text(hud_bottom, `SPEED ` + to_string(speed_display) + ` km/h    TIME ` + format_time(race_time) +
+                 `    SCORE ` + to_string(score) + `    PASSES ` + to_string(overtakes) + `    ` + gpu_name)
+    update_quality_labels()
+}
+
+function update_controls() :
+{
+    var bool menu_mode = state == STATE_MENU
+    var bool race_mode = state == STATE_RACE || state == STATE_COUNTDOWN || state == STATE_PAUSED
+    var bool result_mode = state == STATE_RESULTS
+    gui.config(start_button, `enabled`, menu_mode)
+    gui.config(next_button, `enabled`, result_mode && current_level < LEVEL_COUNT - 1)
+    gui.config(restart_button, `enabled`, race_mode || result_mode)
+    gui.config(pause_button, `enabled`, state == STATE_RACE || state == STATE_PAUSED)
+    gui.config(menu_button, `enabled`, !menu_mode)
+    gui.config(reset_button, `enabled`, true)
+    gui.config(quit_button, `enabled`, true)
+    if (state == STATE_PAUSED) { gui.set_text(pause_button, `RESUME  [Space]`) }
+    else { gui.set_text(pause_button, `PAUSE  [Space]`) }
+    if (state == STATE_RESULTS && current_level < LEVEL_COUNT - 1) {
+        gui.set_text(next_button, `NEXT LEVEL  [Enter]`)
+    } elseif (state == STATE_RESULTS) {
+        gui.set_text(next_button, `CAREER COMPLETE`)
+    } else {
+        gui.set_text(next_button, `NEXT LEVEL`)
+    }
+}
+
+function show_menu() :
+{
+    state = STATE_MENU
+    sound.stop_music(`level`)
+    sound.start_music(`global`)
+    countdown = 0.0
+    camera_shake = 0.0
+    collision_cooldown = 0.0
+    damage = 0.0
+    player_heading = 0.0
+    player_x = 0.0
+    player_world_x = 0.0
+    speed = 0.0
+    race_distance = 0.0
+    race_time = 0.0
+    score = 0
+    overtakes = 0
+    collisions = 0
+    race_rank = 1
+    gui.set_text(status, `CAREER MODE  ·  Select START CAREER to race ` + current_level_name())
+    if (career_complete) {
+        gui.set_text(status, `CAREER COMPLETE  ·  All three stages cleared  ·  Press START to replay`)
+    }
+    gui.set_text(hint, `A/D or ←/→ steer   W/S or ↑/↓ throttle   Space pause   R restart   Esc menu`)
+    update_hud()
+    update_controls()
+    render_frame()
+}
+
+function reset_race_state() :
+{
+    laps = current_laps()
+    total_distance = TRACK_LENGTH * laps
+    race_distance = 0.0
+    race_time = 0.0
+    player_x = 0.0
+    player_world_x = 0.0
+    speed = 0.0
+    camera_shake = 0.0
+    collision_cooldown = 0.0
+    damage = 0.0
+    player_heading = 0.0
+    finish_flash = 0.0
+    finish_braking = false
+    score = 0
+    collisions = 0
+    overtakes = 0
+    race_rank = 1
+    previous_rank = 1
+    ai1_distance = -3.0
+    ai2_distance = -3.6
+    ai3_distance = -3.1
+    ai4_distance = -3.8
+    ai1_lane = -0.62
+    ai2_lane = -0.20
+    ai3_lane = 0.22
+    ai4_lane = 0.64
+}
+
+function start_current_level() :
+{
+    if (current_level > unlocked_level) { current_level = unlocked_level }
+    reset_race_state()
+    primary_rays = 4.0
+    reflection_bounces = 2.0
+    shadow_samples = 4.0
+    sound.stop_music(`global`)
+    sound.start_music(`level`, current_level)
+    sound.play(`engine`, gain: 0.15, pitch: 0.8)
+    state = STATE_COUNTDOWN
+    countdown = 3.0
+    countdown_phase = 3
+    last_ms = timestamp_ms()
+    gui.set_text(status, `GET READY  ·  ` + current_level_name())
+    gui.set_text(hint, `Starting sequence: 3  ·  2  ·  1  ·  GO`)
+    update_hud()
+    update_controls()
+    render_frame()
+}
+
+function finish_race() :
+{
+    state = STATE_RESULTS
+    finish_braking = true
+    finish_flash = 1.0
+    race_rank = calculate_rank()
+    score = score + (5 - race_rank) * 500
+    if (best_time <= 0.0 || race_time < best_time) { best_time = race_time }
+    if (current_level == unlocked_level && unlocked_level < LEVEL_COUNT - 1) {
+        unlocked_level = unlocked_level + 1
+    }
+    if (current_level == LEVEL_COUNT - 1) { career_complete = true }
+    if (career_complete) {
+        gui.set_text(status, `CAREER COMPLETE  ·  You conquered every Neon Apex stage`)
+    } else {
+        gui.set_text(status, `FINISH  ·  Stage ` + to_string(current_level + 1) + ` cleared  ·  Next stage unlocked`)
+    }
+    gui.set_text(hint, `RESULT  ` + format_time(race_time) + `  ·  POSITION ` + to_string(race_rank) + `/5  ·  Press NEXT LEVEL or R to race again`)
+    update_hud()
+    update_controls()
+    render_frame()
+}
+
+function show_results_again() :
+{
+    finish_race()
+}
+
+function next_level(ev: null) :
+{
+    if (state != STATE_RESULTS) { return 0 }
+    if (current_level >= LEVEL_COUNT - 1) {
+        show_menu()
+    } else {
+        current_level = current_level + 1
+        start_current_level()
+    }
+    return 1
+}
+
+function restart_level(ev) :
+{
+    start_current_level()
+}
+
+function start_career(ev) :
+{
+    if (state == STATE_MENU) {
+        if (career_complete) { current_level = 0 }
+        start_current_level()
+    }
+}
+
+function pause_game(ev) :
+{
+    if (state == STATE_RACE) {
+        state = STATE_PAUSED
+        sound.stop_music(`level`)
+        sound.play(`pause`)
+        gui.set_text(status, `PAUSED  ·  Press Space to resume or Esc for menu`)
+    } elseif (state == STATE_PAUSED) {
+        state = STATE_RACE
+        sound.start_music(`level`, current_level)
+        last_ms = timestamp_ms()
+        sound.play(`engine`, gain: 0.12, pitch: speed)
+        gui.set_text(status, `RACE LIVE  ·  ` + current_level_name())
+        gui.set_text(hint, `A/D or ←/→ steer   W/S or ↑/↓ throttle   Space pause   R restart   Esc menu`)
+    }
+    update_controls()
+}
+
+function back_to_menu(ev) :
+{
+    show_menu()
+}
+
+function reset_career(ev) :
+{
+    current_level = 0
+    unlocked_level = 0
+    career_complete = false
+    best_time = 0.0
+    show_menu()
+}
+
+function quit_game(ev) :
+{
+    gui.quit()
+}
+
+function on_close(ev) :
+{
+    gui.quit()
+}
+
+function on_key(ev) :
+{
+    var string key = dict_get(ev, `key`)
+    if (key == `Escape`) {
+        if (state == STATE_MENU) { gui.quit() }
+        else { show_menu() }
+    } elseif (key == `Return` || key == `Enter`) {
+        if (state == STATE_MENU) { start_career(null) }
+        elseif (state == STATE_RESULTS) { next_level(null) }
+    } elseif (key == `Space`) {
+        pause_game(null)
+    } elseif (key == `R`) {
+        if (state == STATE_RACE || state == STATE_PAUSED || state == STATE_RESULTS || state == STATE_COUNTDOWN) {
+            start_current_level()
+        }
+    } elseif (state == STATE_RACE || state == STATE_COUNTDOWN) {
+        if (state == STATE_COUNTDOWN) {
+            if (key == `Left` || key == `A`) { player_x = player_x - 0.085 }
+            if (key == `Right` || key == `D`) { player_x = player_x + 0.085 }
+        } else {
+            if (key == `Left` || key == `A`) { player_x = player_x - 0.085 }
+            if (key == `Right` || key == `D`) { player_x = player_x + 0.085 }
+            if (key == `Up` || key == `W`) {
+                speed = speed + THROTTLE_STEP
+                sound.play(`throttle`, gain: 0.35, pitch: speed)
+            }
+            if (key == `Down` || key == `S`) {
+                speed = speed - BRAKE_STEP
+                sound.play(`brake`, gain: 0.25, pitch: 1.0)
+            }
+        }
+        if (player_x < -0.82) { player_x = -0.82 }
+        if (player_x > 0.82) { player_x = 0.82 }
+        if (speed < MIN_SPEED) { speed = MIN_SPEED }
+        if (speed > MAX_SPEED) { speed = MAX_SPEED }
+    }
+}
+
+function update_ai(delta) :
+{
+    var real bias = current_ai_bias()
+    ai1_distance = ai1_distance + (0.96 + bias) * delta * METERS_PER_TICK
+    ai2_distance = ai2_distance + (1.05 + bias) * delta * METERS_PER_TICK
+    ai3_distance = ai3_distance + (1.12 + bias) * delta * METERS_PER_TICK
+    ai4_distance = ai4_distance + (1.00 + bias) * delta * METERS_PER_TICK
+    ai1_lane = -0.62
+    ai2_lane = -0.20
+    ai3_lane = 0.22
+    ai4_lane = 0.64
+}
+
+function check_collisions() :
+{
+    if (collision_cooldown > 0.0) { return 0 }
+    var bool hit = false
+    if (math_abs(ai1_distance - race_distance) < 12.0 && math_abs(ai1_lane - player_x) < 0.19) { hit = true }
+    if (math_abs(ai2_distance - race_distance) < 12.0 && math_abs(ai2_lane - player_x) < 0.19) { hit = true }
+    if (math_abs(ai3_distance - race_distance) < 12.0 && math_abs(ai3_lane - player_x) < 0.19) { hit = true }
+    if (math_abs(ai4_distance - race_distance) < 12.0 && math_abs(ai4_lane - player_x) < 0.19) { hit = true }
+    if (hit) {
+        collisions = collisions + 1
+        sound.play(`collision`, gain: 0.8, pitch: 0.7)
+        collision_cooldown = 1.25
+        damage = damage + 0.42
+        if (damage > 1.0) { damage = 1.0 }
+        camera_shake = 1.0
+        speed = speed - COLLISION_DECEL
+        if (speed < MIN_SPEED) { speed = MIN_SPEED }
+        score = score - 150
+        if (score < 0) { score = 0 }
+        gui.set_text(status, `IMPACT  ·  Keep clear of traffic  ·  -150 score`)
+    }
+    return 1
+}
+
+function tick(arg) :
+{
+    var int now = timestamp_ms()
+    var real delta = (now - last_ms) / 1000.0
+    last_ms = now
+    if (fps_window_ms == 0) { fps_window_ms = now }
+    if (now - fps_window_ms >= 500) {
+        fps_value = fps_frames * 1000.0 / (now - fps_window_ms)
+        fps_frames = 0
+        fps_window_ms = now
+        update_quality_labels()
+    }
+    if (delta < 0.0) { delta = 0.0 }
+    if (delta > 0.08) { delta = 0.08 }
+    sound.update(delta, speed)
+
+    if (state == STATE_COUNTDOWN) {
+        speed = 0.0
+        countdown = countdown - delta
+        if (countdown <= 0.0) {
+            state = STATE_RACE
+            race_time = 0.0
+            last_ms = timestamp_ms()
+            gui.set_text(status, `RACE LIVE  ·  ` + current_level_name())
+            gui.set_text(hint, `A/D or ←/→ steer   W/S or ↑/↓ throttle   Space pause   R restart   Esc menu`)
+            update_controls()
+        } elseif (countdown > 2.0) {
+            gui.set_text(status, `3  ·  GET READY`)
+            if (countdown_phase != 3) {
+                countdown_phase = 3
+                sound.play(`countdown`, gain: 0.75, pitch: 1.0)
+            }
+        } elseif (countdown > 1.0) {
+            gui.set_text(status, `2  ·  HOLD YOUR LINE`)
+            if (countdown_phase != 2) {
+                countdown_phase = 2
+                sound.play(`countdown`, gain: 0.75, pitch: 1.08)
+            }
+        } else {
+            gui.set_text(status, `1  ·  LIGHTS OUT`)
+            if (countdown_phase != 1) {
+                countdown_phase = 1
+                sound.play(`countdown`, gain: 0.85, pitch: 1.22)
+            }
+        }
+        update_hud()
+        render_frame()
+    } elseif (state == STATE_RACE) {
+        race_time = race_time + delta
+        if (collision_cooldown > 0.0) { collision_cooldown = collision_cooldown - delta }
+        if (damage > 0.0) { damage = damage - delta * 0.12 }
+        if (damage < 0.0) { damage = 0.0 }
+        if (finish_flash > 0.0) { finish_flash = finish_flash - delta * 0.28 }
+        if (finish_flash < 0.0) { finish_flash = 0.0 }
+        if (player_x < -0.82) { player_x = -0.82 }
+        if (player_x > 0.82) { player_x = 0.82 }
+        player_world_x = world_center(race_distance) + player_x * 6.1
+        if (camera_shake > 0.0) { camera_shake = camera_shake - delta * 2.2 }
+        if (camera_shake < 0.0) { camera_shake = 0.0 }
+        if (state == STATE_COUNTDOWN) {
+            speed = 0.0
+        } else {
+            if (speed > 0.0) {
+                speed = speed - COAST_DECEL * delta
+                if (speed < 0.0) { speed = 0.0 }
+            }
+        }
+        player_world_x = world_center(race_distance) + player_x * 6.1
+        race_distance = race_distance + speed * delta * METERS_PER_TICK
+        update_ai(delta)
+        check_collisions()
+        previous_rank = race_rank
+        race_rank = calculate_rank()
+        if (race_rank < previous_rank) {
+            overtakes = overtakes + 1
+            sound.play(`overtake`, gain: 0.25, pitch: 1.1)
+            score = score + 100
+            gui.set_text(status, `OVERTAKE  ·  Position ` + to_string(race_rank) + `/5  ·  +100 score`)
+        }
+        score = score + math_floor(speed * delta * 12.0)
+        if (race_distance >= total_distance) {
+            race_distance = total_distance
+            if (!finish_braking) {
+                finish_braking = true
+                sound.stop(`engine`)
+                sound.play(`finish`, gain: 0.6, pitch: 1.0)
+            }
+            speed = speed - FINISH_DECEL * delta
+            if (speed < 0.0) { speed = 0.0 }
+            finish_race()
+        } else {
+            update_hud()
+            render_frame()
+        }
+    } elseif (state == STATE_RESULTS) {
+        if (speed > 0.0) {
+            speed = speed - FINISH_DECEL * delta
+            if (speed < 0.0) { speed = 0.0 }
+            update_hud()
+            render_frame()
+        }
+    } elseif (state == STATE_PAUSED) {
+        gui.set_text(hint, `Paused at ` + format_time(race_time) + `  ·  Press Space to resume or Esc for menu`)
+    }
+}
+
+function close_gpu() :
+{
+    if (pipeline != 0) {
+        gpu.release(pipeline)
+        pipeline = 0
+    }
+    if (uniforms != 0) {
+        gpu.release(uniforms)
+        uniforms = 0
+    }
+    if (font_atlas_buffer != 0) {
+        gpu.release(font_atlas_buffer)
+        font_atlas_buffer = 0
+    }
+    if (glyph_instances_buffer != 0) {
+        gpu.release(glyph_instances_buffer)
+        glyph_instances_buffer = 0
+    }
+    if (pixels_buffer != 0) {
+        gpu.release(pixels_buffer)
+        pixels_buffer = 0
+    }
+    if (device != 0) {
+        gpu.close(device)
+        device = 0
+    }
+}
+
+// ---- Window and game UI ------------------------------------------------------
+try {
+    gui.theme(dark: true, accent: `#ff5a36`, radius: 7, font_size: 14)
+    win = gui.window(`NEON APEX  /  GPU CAREER`, 760, 610, resizable: false)
+    var int title = gui.label(win, `NEON APEX    //    GPU CAREER EDITION`)
+    gui.pack(title, side: `top`, fill: `x`, padx: 16, pady: 8)
+    var int hud = gui.frame(win)
+    gui.pack(hud, side: `top`, fill: `x`, padx: 20, pady: 2)
+    hud_top = gui.label(hud, `CAREER MODE`)
+    gui.pack(hud_top, side: `top`, fill: `x`)
+    hud_bottom = gui.label(hud, `GPU INITIALIZING`)
+    gui.pack(hud_bottom, side: `top`, fill: `x`)
+    hud_diag = gui.label(hud, `FPS --  ·  FRAME -- ms  ·  RAYS 1   REFLECTIONS 1   SHADOWS 1`)
+    gui.pack(hud_diag, side: `top`, fill: `x`)
+    screen_image = gui.image_rgba(640, 360)
+    screen = gui.picture(win, image: screen_image, width: 640, height: 360)
+    gui.pack(screen, side: `top`, padx: 60, pady: 4)
+    status = gui.label(win, `INITIALIZING GPU…`)
+    gui.pack(status, side: `top`, fill: `x`, padx: 20, pady: 3)
+    hint = gui.label(win, `Loading career mode…`)
+    gui.pack(hint, side: `top`, fill: `x`, padx: 20, pady: 3)
+    gui.forget(status)
+    gui.forget(hint)
+
+    var int quality = gui.frame(win)
+    gui.pack(quality, side: `bottom`, fill: `x`, padx: 20, pady: 2)
+    var int rays_text = gui.label(quality, `PRIMARY RAYS`)
+    gui.pack(rays_text, side: `left`, padx: 3)
+    rays_slider = gui.slider(quality, from: 1, to: 9, value: 9, step: 1, length: 105, command: `on_quality`)
+    gui.pack(rays_slider, side: `left`, padx: 3)
+    rays_value_label = gui.label(quality, `9`)
+    gui.pack(rays_value_label, side: `left`, padx: 3)
+    var int refl_text = gui.label(quality, `REFLECTIONS`)
+    gui.pack(refl_text, side: `left`, padx: 3)
+    reflections_slider = gui.slider(quality, from: 0, to: 4, value: 4, step: 1, length: 75, command: `on_quality`)
+    gui.pack(reflections_slider, side: `left`, padx: 3)
+    reflections_value_label = gui.label(quality, `4`)
+    gui.pack(reflections_value_label, side: `left`, padx: 3)
+    var int shadow_text = gui.label(quality, `SHADOWS`)
+    gui.pack(shadow_text, side: `left`, padx: 3)
+    shadows_slider = gui.slider(quality, from: 0, to: 4, value: 4, step: 1, length: 105, command: `on_quality`)
+    gui.pack(shadows_slider, side: `left`, padx: 3)
+    shadows_value_label = gui.label(quality, `4`)
+    gui.pack(shadows_value_label, side: `left`, padx: 3)
+
+    var int bar1 = gui.frame(win)
+    gui.pack(bar1, side: `bottom`, fill: `x`, padx: 20, pady: 2)
+    start_button = gui.button(bar1, `START CAREER  [Enter]`, command: `start_career`)
+    gui.pack(start_button, side: `left`, padx: 3)
+    next_button = gui.button(bar1, `NEXT LEVEL  [Enter]`, command: `next_level`)
+    gui.pack(next_button, side: `left`, padx: 3)
+    restart_button = gui.button(bar1, `RESTART  [R]`, command: `restart_level`)
+    gui.pack(restart_button, side: `left`, padx: 3)
+    pause_button = gui.button(bar1, `PAUSE  [Space]`, command: `pause_game`)
+    gui.pack(pause_button, side: `left`, padx: 3)
+
+    var int bar2 = gui.frame(win)
+    gui.pack(bar2, side: `bottom`, fill: `x`, padx: 20, pady: 2)
+    menu_button = gui.button(bar2, `MAIN MENU  [Esc]`, command: `back_to_menu`)
+    gui.pack(menu_button, side: `left`, padx: 3)
+    reset_button = gui.button(bar2, `RESET CAREER`, command: `reset_career`)
+    gui.pack(reset_button, side: `left`, padx: 3)
+    quit_button = gui.button(bar2, `QUIT`, command: `quit_game`)
+    gui.pack(quit_button, side: `right`, padx: 3)
+
+    gui.on(win, `key`, `on_key`)
+    gui.on(win, `close`, `on_close`)
+    gui.on(rays_slider, `change`, `on_quality`)
+    gui.on(reflections_slider, `change`, `on_quality`)
+    gui.on(shadows_slider, `change`, `on_quality`)
+    sound.init()
+    init_gpu()
+    show_menu()
+    last_ms = timestamp_ms()
+    gui.every(33, `tick`)
+    gui.mainloop()
+    sound.shutdown()
+    close_gpu()
+} catch (err) {
+    term_write_err(`NEON APEX failed: ` + err + `\n`)
+    sound.shutdown()
+    close_gpu()
+    process_exit(1)
+}

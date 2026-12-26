@@ -1,0 +1,13 @@
+name=neon_apex
+package=com.mima1234
+appid=org.tabby.neon-apex
+version=0.4
+author=Tabby Demo
+main=main
+mod=main
+mod=sound
+mod=track
+mod=renderer
+dep=gui
+dep=gpu
+dep=audio

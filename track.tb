@@ -1,0 +1,25 @@
+// Neon Apex track coordinate contract.
+const real TRACK_LENGTH = 1200.0
+const real ROAD_HALF = 5.4
+const real PLAYER_HALF_WIDTH = 4.65
+const real METERS_PER_TICK = 55.0
+
+function center(z, theme) :
+{
+    var real a = z * 6.2831853 / TRACK_LENGTH
+    if (theme == 1) { return 13.0 * math_sin(4.0 * a + 1.8) + 4.2 * math_sin(9.0 * a) }
+    if (theme == 2) { return 10.5 * math_sin(6.0 * a - 1.3) + 5.0 * math_sin(10.0 * a + 0.4) }
+    return 15.0 * math_sin(4.0 * a - 1.45) + 4.0 * math_sin(8.0 * a + 0.45)
+}
+
+function player_lane(world_x, z, theme) :
+{
+    return (world_x - center(z, theme)) / 6.1
+}
+
+function clamp_player_lane(value) :
+{
+    if (value < -0.82) { return -0.82 }
+    if (value > 0.82) { return 0.82 }
+    return value
+}
