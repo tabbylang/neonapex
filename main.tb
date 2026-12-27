@@ -3,7 +3,7 @@
 // Run:
 //   tabby run main.manifest
 //
-// The CPU owns the career state, physics, AI and HUD. The Metal/WGPU compute
+// The CPU owns the career state, physics, AI and HUD. The WebGPU compute
 // shader renders the complete 640x360 frame every tick and receives the live
 // race state through a compact uniform buffer.
 
@@ -19,6 +19,7 @@ const int STATE_RACE = 2
 const int STATE_PAUSED = 3
 const int STATE_RESULTS = 4
 
+const int FRAME_INTERVAL_MS = 33
 const int LEVEL_COUNT = 3
 const real TRACK_LENGTH = 1200.0
 const real METERS_PER_TICK = 55.0
@@ -61,10 +62,9 @@ var int fps_window_ms = 0
 var int fps_frames = 0
 var real fps_value = 0.0
 var int frame_time_ms = 0
-var real primary_rays = 9.0
-var real reflection_bounces = 4.0
-var real shadow_samples = 4.0
-var int quality_frame = 0
+var real primary_rays = 1.0
+var real reflection_bounces = 1.0
+var real shadow_samples = 1.0
 var int rays_slider = 0
 var int reflections_slider = 0
 var int shadows_slider = 0
@@ -84,7 +84,7 @@ var real countdown = 0.0
 var int last_ms = 0
 var real player_x = 0.0
 var real player_world_x = 0.0
-var real speed = 0.72
+var real speed = 0.0
 var real camera_shake = 0.0
 var real collision_cooldown = 0.0
 var real damage = 0.0
@@ -108,8 +108,6 @@ var real map_pulse = 0.0
 var real finish_flash = 0.0
 var bool finish_braking = false
 var int countdown_phase = 3
-
-use renderer
 
 function current_level_name() :
 {
@@ -149,16 +147,6 @@ function format_time(value) :
     var int secs = whole % 60
     var int centis = math_floor((value - whole) * 100.0)
     return two_digits(mins) + `:` + two_digits(secs) + `.` + two_digits(centis)
-}
-
-function choose_device() :
-{
-    var list cards = gpu.devices()
-    for (var int i = 0; i < list_size(cards); i = i + 1) {
-        var dict card = list_get(cards, i)
-        if (!dict_get(card, `software`)) { return i }
-    }
-    throw `GPU_UNAVAILABLE: no hardware adapter`
 }
 
 function glyph_row(code, row) :
@@ -590,12 +578,9 @@ function build_glyph_instances() :
     return data
 }
 
-function init_gpu() :
+function open_gpu(index) :
 {
-    var int index = choose_device()
     device = gpu.open(index)
-    var any info = gpu.info(device)
-    gpu_name = dict_get(info, `name`) + ` / ` + dict_get(info, `backend`)
     pipeline = gpu.compile(device, renderer.shader_source())
     pixels_buffer = gpu.buffer(device, 640 * 360 * 4)
     uniforms = gpu.buffer(device, 96, `uniform`)
@@ -606,6 +591,33 @@ function init_gpu() :
     list_push(bindings, uniforms)
     list_push(bindings, font_atlas_buffer)
     list_push(bindings, glyph_instances_buffer)
+}
+
+function init_gpu() :
+{
+    var list cards = gpu.devices()
+    var list candidates = renderer.adapter_order(cards)
+    if (list_size(candidates) == 0) { throw `GPU_UNAVAILABLE: no hardware adapter` }
+
+    for each (index in candidates) {
+        var dict card = list_get(cards, index)
+        gpu_name = dict_get(card, `name`) + ` / ` + dict_get(card, `backend`)
+        term_write_err(`NEON APEX: initializing ${gpu_name}...\n`)
+        if (dict_get(card, `backend`) == `dx12`) {
+            term_write_err(`NEON APEX: DX12 shader compilation may take a minute or more.\n`)
+        }
+        try {
+            open_gpu(index)
+            select_quality(card)
+            term_write_err(`NEON APEX: ready on ${gpu_name} | ` + quality_text() + `\n`)
+            return
+        } catch (err) {
+            close_gpu()
+            if (str_find(err, `GPU_`) != 0) { throw err }
+            term_write_err(`NEON APEX: ${gpu_name} failed: ${err}\n`)
+        }
+    }
+    throw `GPU_UNAVAILABLE: all hardware adapters failed to initialize`
 }
 
 function quality_text() :
@@ -628,9 +640,8 @@ function on_quality(ev) :
     if (target == rays_slider) { primary_rays = value }
     elseif (target == reflections_slider) { reflection_bounces = value }
     elseif (target == shadows_slider) { shadow_samples = value }
-    quality_frame = quality_frame + 1
-    update_quality_labels()
     render_frame()
+    update_quality_labels()
 }
 
 function world_center(z) :
@@ -638,7 +649,7 @@ function world_center(z) :
     return track.center(z, current_level)
 }
 
-function render_frame() :
+function render_pixels() :
 {
     var list values = list_new()
     // Keep this order in lockstep with the 96-byte WGSL Params struct:
@@ -668,7 +679,6 @@ function render_frame() :
     list_push(values, player_heading)
     list_push(values, damage)
     list_push(values, finish_flash)
-    var int started_ms = timestamp_ms()
     gpu.write(glyph_instances_buffer, gpu.pack_f32(build_glyph_instances()))
     gpu.write(uniforms, gpu.pack_f32(values))
     gpu.dispatch(pipeline, bindings, (640 * 360 + 63) / 64)
@@ -676,7 +686,42 @@ function render_frame() :
     if (stream_size(frame) != 640 * 360 * 4) {
         throw `GPU_BACKEND: incomplete frame readback`
     }
-    gui.image_update(screen_image, frame)
+    return frame
+}
+
+// Exercise dispatch and readback before accepting an adapter. Don't lower the
+// preset for a single slow first dispatch (driver warm-up). Aim for a 33 ms tick.
+function fits_frame_budget() :
+{
+    for (var int attempt = 0; attempt < 2; attempt = attempt + 1) {
+        var int started_ms = timestamp_ms()
+        var stream probe = render_pixels()
+        if (timestamp_ms() - started_ms <= FRAME_INTERVAL_MS) { return true }
+    }
+    return false
+}
+
+function select_quality(card) :
+{
+    if (dict_get(card, `kind`) == `discrete` || dict_get(card, `backend`) == `metal`) {
+        primary_rays = 4.0
+        reflection_bounces = 2.0
+        shadow_samples = 4.0
+        if (fits_frame_budget()) { return }
+    }
+    primary_rays = 1.0
+    reflection_bounces = 1.0
+    shadow_samples = 1.0
+    if (!fits_frame_budget()) {
+        reflection_bounces = 0.0
+        shadow_samples = 0.0
+    }
+}
+
+function render_frame() :
+{
+    var int started_ms = timestamp_ms()
+    gui.image_update(screen_image, render_pixels())
     frame_time_ms = timestamp_ms() - started_ms
     fps_frames = fps_frames + 1
     if (fps_window_ms == 0) { fps_window_ms = timestamp_ms() }
@@ -751,9 +796,9 @@ function show_menu() :
         gui.set_text(status, `CAREER COMPLETE  ·  All three stages cleared  ·  Press START to replay`)
     }
     gui.set_text(hint, `A/D or ←/→ steer   W/S or ↑/↓ throttle   Space pause   R restart   Esc menu`)
+    render_frame()
     update_hud()
     update_controls()
-    render_frame()
 }
 
 function reset_race_state() :
@@ -790,9 +835,6 @@ function start_current_level() :
 {
     if (current_level > unlocked_level) { current_level = unlocked_level }
     reset_race_state()
-    primary_rays = 4.0
-    reflection_bounces = 2.0
-    shadow_samples = 4.0
     sound.stop_music(`global`)
     sound.start_music(`level`, current_level)
     sound.play(`engine`, gain: 0.15, pitch: 0.8)
@@ -1085,6 +1127,7 @@ function tick(arg) :
 
 function close_gpu() :
 {
+    list_clear(bindings)
     if (pipeline != 0) {
         gpu.release(pipeline)
         pipeline = 0
@@ -1113,6 +1156,8 @@ function close_gpu() :
 
 // ---- Window and game UI ------------------------------------------------------
 try {
+    // Compile before creating the native window: gpu.compile is synchronous.
+    init_gpu()
     gui.theme(dark: true, accent: `#ff5a36`, radius: 7, font_size: 14)
     win = gui.window(`NEON APEX  /  GPU CAREER`, 760, 610, resizable: false)
     var int title = gui.label(win, `NEON APEX    //    GPU CAREER EDITION`)
@@ -1121,14 +1166,14 @@ try {
     gui.pack(hud, side: `top`, fill: `x`, padx: 20, pady: 2)
     hud_top = gui.label(hud, `CAREER MODE`)
     gui.pack(hud_top, side: `top`, fill: `x`)
-    hud_bottom = gui.label(hud, `GPU INITIALIZING`)
+    hud_bottom = gui.label(hud, gpu_name)
     gui.pack(hud_bottom, side: `top`, fill: `x`)
-    hud_diag = gui.label(hud, `FPS --  ·  FRAME -- ms  ·  RAYS 1   REFLECTIONS 1   SHADOWS 1`)
+    hud_diag = gui.label(hud, quality_text())
     gui.pack(hud_diag, side: `top`, fill: `x`)
     screen_image = gui.image_rgba(640, 360)
     screen = gui.picture(win, image: screen_image, width: 640, height: 360)
     gui.pack(screen, side: `top`, padx: 60, pady: 4)
-    status = gui.label(win, `INITIALIZING GPU…`)
+    status = gui.label(win, ``)
     gui.pack(status, side: `top`, fill: `x`, padx: 20, pady: 3)
     hint = gui.label(win, `Loading career mode…`)
     gui.pack(hint, side: `top`, fill: `x`, padx: 20, pady: 3)
@@ -1139,21 +1184,21 @@ try {
     gui.pack(quality, side: `bottom`, fill: `x`, padx: 20, pady: 2)
     var int rays_text = gui.label(quality, `PRIMARY RAYS`)
     gui.pack(rays_text, side: `left`, padx: 3)
-    rays_slider = gui.slider(quality, from: 1, to: 9, value: 9, step: 1, length: 105, command: `on_quality`)
+    rays_slider = gui.slider(quality, from: 1, to: 4, value: primary_rays, step: 1, length: 105, command: `on_quality`)
     gui.pack(rays_slider, side: `left`, padx: 3)
-    rays_value_label = gui.label(quality, `9`)
+    rays_value_label = gui.label(quality, ``)
     gui.pack(rays_value_label, side: `left`, padx: 3)
     var int refl_text = gui.label(quality, `REFLECTIONS`)
     gui.pack(refl_text, side: `left`, padx: 3)
-    reflections_slider = gui.slider(quality, from: 0, to: 4, value: 4, step: 1, length: 75, command: `on_quality`)
+    reflections_slider = gui.slider(quality, from: 0, to: 2, value: reflection_bounces, step: 1, length: 75, command: `on_quality`)
     gui.pack(reflections_slider, side: `left`, padx: 3)
-    reflections_value_label = gui.label(quality, `4`)
+    reflections_value_label = gui.label(quality, ``)
     gui.pack(reflections_value_label, side: `left`, padx: 3)
     var int shadow_text = gui.label(quality, `SHADOWS`)
     gui.pack(shadow_text, side: `left`, padx: 3)
-    shadows_slider = gui.slider(quality, from: 0, to: 4, value: 4, step: 1, length: 105, command: `on_quality`)
+    shadows_slider = gui.slider(quality, from: 0, to: 4, value: shadow_samples, step: 1, length: 105, command: `on_quality`)
     gui.pack(shadows_slider, side: `left`, padx: 3)
-    shadows_value_label = gui.label(quality, `4`)
+    shadows_value_label = gui.label(quality, ``)
     gui.pack(shadows_value_label, side: `left`, padx: 3)
 
     var int bar1 = gui.frame(win)
@@ -1178,14 +1223,10 @@ try {
 
     gui.on(win, `key`, `on_key`)
     gui.on(win, `close`, `on_close`)
-    gui.on(rays_slider, `change`, `on_quality`)
-    gui.on(reflections_slider, `change`, `on_quality`)
-    gui.on(shadows_slider, `change`, `on_quality`)
     sound.init()
-    init_gpu()
     show_menu()
     last_ms = timestamp_ms()
-    gui.every(33, `tick`)
+    gui.every(FRAME_INTERVAL_MS, `tick`)
     gui.mainloop()
     sound.shutdown()
     close_gpu()

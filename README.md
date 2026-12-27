@@ -1,24 +1,30 @@
 # Neon Apex GPU Career
 
-Neon Apex is a Tabby/WGSL GPU arcade racer. The CPU owns career state, driving, AI traffic, collisions and HUD; a Metal/WGPU compute shader traces the 640×360 frame on the selected hardware GPU. The game also uses Tabby's `audio` standard library for procedural engine, throttle, brake, collision, overtake, pause and finish sounds.
+Neon Apex is a Tabby/WGSL GPU arcade racer. The CPU owns career state, driving, AI traffic, collisions and HUD; a WebGPU compute shader traces the 640×360 frame on the selected hardware GPU. The game also uses Tabby's `audio` standard library for procedural engine, throttle, brake, collision, overtake, pause and finish sounds.
 
 The renderer is a bounded real-time geometric ray tracer, not an offline multi-sample path tracer. It supports configurable primary-ray samples, reflection bounces and shadow samples. The scene uses world-space road geometry with continuous track curvature, lane markings, shoulders, guard rails, overhead gantries, lamps, buildings, trees, distant terrain, and modeled player/AI cars with coachwork, glass, wheels and lights. Neon Coast, Storm Circuit and Canyon Overdrive use different sky, lighting, wet-road and atmospheric treatments. Audio is synthesized procedurally through Tabby's `audio` standard library; no external sound samples are required.
 
 ## Run
 
-```bash
-cd /Users/mima1234/tabby-racer
-export TABBY_BIN="$HOME/.tabby/bin"
-export TABBY_LIB="$HOME/.tabby/lib"
-export PATH="$TABBY_BIN:$PATH"
+From the project directory, with the Tabby tools on `PATH` (including the `gpu`, `gui` and `audio` plugins and standard libraries):
+
+```sh
 tabby run main.manifest
 ```
+
+To run the current source without replacing an existing `.t` package, use `vm main.tb` (`vm.exe main.tb` in PowerShell).
 
 The packaged program is produced by:
 
 ```bash
 tabby build main.manifest
 ```
+
+## GPU selection
+
+The game skips software adapters. On Windows it tries Vulkan before DX12, because the DX12 FXC compiler can take over a minute to compile this shader. macOS uses Metal and Linux uses Vulkan. Within a backend, discrete GPUs are tried first. If a device fails to open, compile the shader, allocate buffers or render a test frame, the game releases its resources and tries the next hardware adapter.
+
+Initialization is synchronous and runs **before** the game window opens. The terminal shows each attempt and the selected GPU, backend and quality. The game HUD shows the active device and backend. If startup reports `GPU_UNAVAILABLE`, check the preceding errors, the graphics driver, the Tabby GPU plugin and `stdlib/gpu`. If set, `TABBY_BIN` must point to the toolchain directory.
 
 ## Controls
 
@@ -47,10 +53,14 @@ The current in-frame display also includes a compact live route map in the upper
 Neon Coast uses a clear blue daytime sky, while Canyon Overdrive uses a stronger orange-red sunset gradient and sun disk. Atmospheric fog is kept light in the first and third stages, with Storm Circuit retaining denser weather haze.
 
 The simulation speed is limited to `-20 KMH` reverse through `160 KMH` forward (`speed × 120` in the HUD). `W` / `↑` adds throttle in discrete steps; when the throttle key is released, the car coasts and gradually decelerates to `0 KMH` instead of receiving automatic forward acceleration. Collision deceleration remains stronger for immediate feedback.
+
+The game chooses quality once at startup using 640×360 test frames. Discrete GPUs and Metal start at `4 / 2 / 4`; other hardware starts at `1 / 1 / 1`. If the first two frames at a setting both exceed the 33 ms frame budget, the game steps down from `4 / 2 / 4` to `1 / 1 / 1`, then to `1 / 0 / 0` if needed. These are startup estimates, not a frame-rate guarantee. Manual changes persist across races and restarts for the current session.
+
+- **PRIMARY RAYS** — 1–4 samples per pixel.
 - **REFLECTIONS** — 0–2 bounded reflection bounces. `0` disables secondary reflection rays.
 - **SHADOWS** — 0–4 shadow samples. `0` disables shadow queries; higher values average a small set of hard-shadow directions.
 
-Changes take effect immediately and are useful for comparing image quality and GPU cost. These are diagnostic controls rather than quality presets: increasing all three can reduce throughput substantially. The tested high setting (`4 / 2 / 4`) displayed approximately 30 FPS and 28 ms frame time during a short live run on Apple M4 / Metal; this is an observation, not a long-run benchmark.
+Slider changes take effect immediately. Increasing all three can reduce throughput substantially. The tested high setting (`4 / 2 / 4`) displayed approximately 30 FPS and 28 ms frame time during a short live run on Apple M4 / Metal; this is an observation, not a long-run benchmark.
 
 ## Project structure
 
@@ -63,10 +73,7 @@ The project now uses small local Tabby modules while preserving the existing GPU
 
 The player uses the shared lane-only arcade coordinate contract: each tick derives world X as `road_center + lane_offset × lane_width` and clamps the lane to the drivable corridor. AI vehicles follow the authored road curve and the player's heading remains forward-facing. `main.manifest` packages each local module into the `.t` artifact.
 
-
-The game requires a hardware adapter exposed by Tabby's `gpu` standard library. The tested machine is Apple M4 / Metal. The live HUD reports `Apple M4 / metal`. The shader receives live player and AI positions, steering state, damage state, quality settings, glyph instances and a bitmap font atlas through GPU storage/uniform buffers and renders the complete frame on the GPU. Output remains fixed at 640×360 for predictable compatibility.
-
-If startup reports `GPU_UNAVAILABLE`, confirm that the Tabby GPU plugin and `stdlib/gpu` are installed and that `TABBY_BIN` points to the toolchain directory.
+The shader receives live player and AI positions, steering state, damage state, quality settings, glyph instances and a bitmap font atlas through GPU storage/uniform buffers and renders the complete frame on the GPU. Output remains fixed at 640×360 for predictable compatibility.
 
 ## Sound
 

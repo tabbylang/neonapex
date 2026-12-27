@@ -1,4 +1,27 @@
-// Neon Apex renderer module. GPU resources are owned by main for now.
+// The indices passed to gpu.open must refer to the original gpu.devices() list.
+// Prefer Metal/Vulkan over DX12 (very slow FXC compilation on Windows), then
+// discrete GPUs within each group. Preserve the driver order for equal choices.
+function adapter_order(cards) :
+{
+    var list preferred = list_new()
+    var list other = list_new()
+    var list dx_discrete = list_new()
+    var list dx_other = list_new()
+    for (var int i = 0; i < list_size(cards); i = i + 1) {
+        var dict card = list_get(cards, i)
+        if (dict_get(card, `software`) || dict_get(card, `kind`) == `cpu`) { continue }
+        var bool dx12 = dict_get(card, `backend`) == `dx12`
+        var bool discrete = dict_get(card, `kind`) == `discrete`
+        if (dx12 && discrete) { list_push(dx_discrete, i) }
+        elseif (dx12) { list_push(dx_other, i) }
+        elseif (discrete) { list_push(preferred, i) }
+        else { list_push(other, i) }
+    }
+    list_extend(preferred, other)
+    list_extend(preferred, dx_discrete)
+    list_extend(preferred, dx_other)
+    return preferred
+}
 
 function shader_source() :
 {
@@ -554,11 +577,18 @@ fn main(@builtin(global_invocation_id) id:vec3u) {
     let front=normalize(aim-eye); let right=normalize(cross(UP,front));
     let up=cross(front,right);
     let d=normalize(front+lens*(xy.x*right+xy.y*up));
-    let rays=floor(max(g.quality.x,1.0));
-    var c=trace(Ray(eye,d));
-    if (rays>1.0) { c=mix(c,trace(Ray(eye,normalize(d+right*0.001))),0.5); }
-    if (rays>2.0) { c=mix(c,trace(Ray(eye,normalize(d+up*0.001))),0.333); }
-    if (rays>3.0) { c=mix(c,trace(Ray(eye,normalize(d+normalize(right+up)*0.001))),0.25); }
+    // A single trace call site keeps the compiler from inlining the scene four times.
+    let rays=u32(clamp(g.quality.x,1.0,4.0));
+    let weights=vec4f(1.0,0.5,0.333,0.25);
+    var c=vec3f(0.0);
+    for (var i=0u;i<rays;i++) {
+        var dir=d;
+        if (i==1u) { dir=normalize(d+right*0.001); }
+        if (i==2u) { dir=normalize(d+up*0.001); }
+        if (i==3u) { dir=normalize(d+normalize(right+up)*0.001); }
+        let color=trace(Ray(eye,dir));
+        c=mix(c,color,weights[i]);
+    }
     if (storm()) {
         let field=vec2f(uv.x+uv.y*0.21,uv.y-g.time*1.44)*vec2f(250,8);
         let drop=hash(floor(field));
