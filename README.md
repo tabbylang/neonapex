@@ -4,6 +4,10 @@ Neon Apex is a Tabby/WGSL GPU arcade racer. The CPU owns career state, driving, 
 
 The renderer is a bounded real-time geometric ray tracer, not an offline multi-sample path tracer. It supports configurable primary-ray samples, reflection bounces and shadow samples. The scene uses world-space road geometry with continuous track curvature, lane markings, shoulders, guard rails, overhead gantries, lamps, buildings, trees, distant terrain, and modeled player/AI cars with coachwork, glass, wheels and lights. Neon Coast, Storm Circuit and Canyon Overdrive use different sky, lighting, wet-road and atmospheric treatments. Audio is synthesized procedurally through Tabby's `audio` standard library; no external sound samples are required.
 
+## Demo
+
+<video src="./demo.mp4" controls width="640"></video>
+
 ## Run
 
 From the project directory, with the Tabby tools on `PATH` (including the `gpu`, `gui` and `audio` plugins and standard libraries):
