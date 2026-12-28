@@ -6,7 +6,9 @@ The renderer is a bounded real-time geometric ray tracer, not an offline multi-s
 
 ## Demo
 
-<video src="https://github.com/tabbylang/neonapex/raw/refs/heads/main/demo.mp4" controls width="640"></video>
+[播放 demo.mp4](./demo.mp4)
+
+GitHub 不会在仓库 README 中可靠地渲染相对路径的 `<video>` 标签，点击上面的链接即可打开 GitHub 的视频预览页面。
 
 ## Run
 
